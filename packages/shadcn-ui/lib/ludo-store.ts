@@ -1,8 +1,10 @@
 // lib/ludo-store.ts
 import { newLudoGame, removePlayer } from "./ludo-rules";
+import { broadcast } from "./pusher";
 import {
   BOARD_COLORS,
   LUDO_COLORS,
+  ludoChannel,
   type BoardSize,
   type LudoColor,
   type LudoGame,
@@ -48,6 +50,14 @@ export const createLudoGame = async (gameId: string, socketId: string, arms: Boa
 export const saveLudoGame = async (gameId: string, game: StoredLudoGame) => {
   game.state = { ...game.state, version: game.state.version + 1 };
   await games.set(gameId, game);
+  return game;
+};
+
+// Saves a room and sends it to every player at the same time, rather than one after the other:
+// both are network round trips, and players are waiting on the broadcast
+export const publishLudoGame = async (gameId: string, game: StoredLudoGame) => {
+  game.state = { ...game.state, version: game.state.version + 1 };
+  await Promise.all([games.set(gameId, game), broadcast(ludoChannel(gameId), "game-state-update", game.state)]);
   return game;
 };
 

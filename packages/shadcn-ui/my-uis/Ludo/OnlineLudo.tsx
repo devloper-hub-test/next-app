@@ -5,7 +5,7 @@ import { Copy, Play, RotateCcw } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { getPusherClient } from "../../lib/pusher-client";
-import { distinctChoices, legalTokens } from "../../lib/ludo-rules";
+import { applyMove, distinctChoices, legalTokens } from "../../lib/ludo-rules";
 import {
   BOARD_COLORS,
   LUDO_COLOR_NAMES,
@@ -31,6 +31,9 @@ async function postJson<T>(url: string, body: object): Promise<T> {
 }
 
 type JoinResponse = { gameId: string; color: LudoColor; game: OnlineLudoState };
+
+// While a game is on, check in now and then in case a live update was missed
+const RESYNC_MS = 4000;
 
 export default function OnlineLudo({ onExit }: { onExit: () => void }) {
   const [socketId, setSocketId] = useState<string | null>(null);
@@ -71,6 +74,13 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
     };
   }, []);
 
+  // Fetches the room as the server has it. `force` takes it even over a newer-looking guess of ours.
+  const resync = async (force = false) => {
+    if (!gameId) return;
+    const response = await fetch(`/api/ludo/state?gameId=${gameId}`).catch(() => null);
+    if (response?.ok) (force ? setRoomState : setRoom)((await response.json()).game);
+  };
+
   // Live updates for the current room
   useEffect(() => {
     if (!gameId) return;
@@ -80,10 +90,7 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
     channel.bind("player-left", ({ color }: { color: LudoColor }) =>
       setNotice(`${LUDO_COLOR_NAMES[color]} left the game.`)
     );
-    channel.bind("pusher:subscription_succeeded", async () => {
-      const response = await fetch(`/api/ludo/state?gameId=${gameId}`);
-      if (response.ok) setRoom((await response.json()).game);
-    });
+    channel.bind("pusher:subscription_succeeded", () => resync());
     channel.bind("pusher:subscription_error", () =>
       setNotice("Couldn't connect to the game. Try leaving and rejoining.")
     );
@@ -92,6 +99,27 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
       pusher.unsubscribe(ludoChannel(gameId));
     };
   }, [gameId]);
+
+  // Phones pause the live connection while the browser is in the background, so catch up when it
+  // comes back, and poll gently during a game in case an update slipped through the gap
+  const playing = room?.status === "playing";
+  useEffect(() => {
+    if (!gameId) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") resync();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = playing
+      ? setInterval(() => {
+          if (document.visibilityState === "visible") resync();
+        }, RESYNC_MS)
+      : undefined;
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- resync only reads gameId
+  }, [gameId, playing]);
 
   // Free our seat if the tab is closed
   useEffect(() => {
@@ -130,6 +158,24 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
   const game = room?.game ?? null;
   const myTurn = Boolean(game && room?.status === "playing" && myColor && game.turn === myColor);
 
+  // Moves follow the rules exactly, so show ours straight away instead of waiting for the server.
+  // The half version step keeps older updates from undoing it; the server's answer (one step up),
+  // or a forced resync if it refuses, replaces it.
+  const move = (token: number) => {
+    if (pending || !game || !myTurn || !legalTokens(game).includes(token)) return;
+    setRoomState((current) =>
+      current?.game ? { ...current, version: current.version + 0.5, game: applyMove(current.game, token) } : current
+    );
+    run(async () => {
+      try {
+        setRoom((await postJson<{ game: OnlineLudoState }>("/api/ludo/move", { gameId, socketId, token })).game);
+      } catch (error) {
+        await resync(true);
+        throw error;
+      }
+    });
+  };
+
   // Play your move for you when there's only one real choice
   const autoMoved = useRef(-1);
   useEffect(() => {
@@ -139,7 +185,7 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
     const rollId = game.rolls;
     const timer = setTimeout(() => {
       autoMoved.current = rollId;
-      send("/api/ludo/move", { token: choices[0] });
+      move(choices[0]);
     }, DIE_SETTLE_MS + 350);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run only when the game changes
@@ -289,9 +335,7 @@ export default function OnlineLudo({ onExit }: { onExit: () => void }) {
           <LudoBoard
             game={game}
             movable={movable}
-            onTokenClick={(token) => {
-              if (!pending) send("/api/ludo/move", { token });
-            }}
+            onTokenClick={move}
             perspective={myColor}
             label={name}
             center={

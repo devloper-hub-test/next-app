@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server";
 import { readBody } from "shadcn-ui/lib/request-body";
-import { colorForSocket, getLudoGame, saveLudoGame, withGame } from "shadcn-ui/lib/ludo-store";
+import { colorForSocket, getLudoGame, publishLudoGame, withGame } from "shadcn-ui/lib/ludo-store";
 import { applyMove, legalTokens } from "shadcn-ui/lib/ludo-rules";
-import { broadcast } from "shadcn-ui/lib/pusher";
-import { ludoChannel } from "shadcn-ui/types/ludo";
 
 export async function POST(request: Request): Promise<NextResponse> {
   const body = await readBody(request);
@@ -32,9 +30,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   game.state = withGame(game.state, applyMove(current, token));
-  await saveLudoGame(gameId, game);
-
-  await broadcast(ludoChannel(gameId), "game-state-update", game.state);
+  await publishLudoGame(gameId, game);
 
   return NextResponse.json({ game: game.state });
 }

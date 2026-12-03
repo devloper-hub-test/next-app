@@ -1,8 +1,6 @@
 import { NextResponse } from "next/server";
 import { readBody } from "shadcn-ui/lib/request-body";
-import { colorForSocket, getLudoGame, saveLudoGame, seatedColors, startRound } from "shadcn-ui/lib/ludo-store";
-import { broadcast } from "shadcn-ui/lib/pusher";
-import { ludoChannel } from "shadcn-ui/types/ludo";
+import { colorForSocket, getLudoGame, publishLudoGame, seatedColors, startRound } from "shadcn-ui/lib/ludo-store";
 
 // Starts the first game once at least two players are in, and every rematch after that
 export async function POST(request: Request): Promise<NextResponse> {
@@ -25,9 +23,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   game.state = startRound(game.state, players);
-  await saveLudoGame(gameId, game);
-
-  await broadcast(ludoChannel(gameId), "game-state-update", game.state);
+  await publishLudoGame(gameId, game);
 
   return NextResponse.json({ game: game.state });
 }

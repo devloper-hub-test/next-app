@@ -12,7 +12,7 @@ import {
   newLudoGame,
   rollDie,
 } from "../../lib/ludo-rules";
-import { LUDO_COLOR_NAMES, type BoardSize, type BotLevel, type LudoColor, type LudoGame } from "../../types/ludo";
+import type { BoardSize, BotLevel, LudoColor, LudoGame } from "../../types/ludo";
 import { BOARD_COLUMN_STYLE, LudoBoard } from "./components/ludo-board";
 import { DIE_SETTLE_MS, Die, PlayerList, TurnBanner, describeNote } from "./components/ludo-hud";
 import { GameOverDialog } from "./components/game-over-dialog";
@@ -22,59 +22,82 @@ export interface SoloRecord {
   games: number;
 }
 
-interface SoloLudoProps {
-  you: LudoColor;
-  opponents: LudoColor[];
+/** One seat at a game played on this device: a person taking turns on the screen, or a bot */
+export interface LocalSeat {
+  color: LudoColor;
+  name: string;
+  bot: boolean;
+}
+
+interface LocalLudoProps {
+  seats: LocalSeat[]; // the first seat goes first and the board is drawn from their side
   arms: BoardSize;
-  level: BotLevel;
+  level: BotLevel; // how well the bots play
   onExit: () => void;
-  onGameOver: (level: BotLevel, won: boolean) => void;
+  onGameOver?: (won: boolean) => void; // solo games keep a record against each bot level
 }
 
 const BOT_ROLL_MS = 1300; // lets the last roll land and the last token finish walking
-const AUTO_MOVE_MS = 350; // pause before playing your only possible move
+const AUTO_MOVE_MS = 350; // pause before playing a person's only possible move
 
-export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOver }: SoloLudoProps) {
-  const colors = [you, ...opponents];
-  const newGame = () => newLudoGame(colors, you, arms);
-  const [game, setGame] = useState<LudoGame>(newGame);
+/**
+ * A game on this one device: you against bots, or friends passing the phone round
+ * (pass & play), or any mix of the two.
+ */
+export default function LocalLudo({ seats, arms, level, onExit, onGameOver }: LocalLudoProps) {
+  const humans = seats.filter((seat) => !seat.bot).map((seat) => seat.color);
+  // With one person at the table everything is about "you"; with several, each turn is someone's by name
+  const solo = humans.length === 1;
+  const newGame = (first: LudoColor = seats[0].color) =>
+    newLudoGame(
+      seats.map((seat) => seat.color),
+      first,
+      arms
+    );
+  const [game, setGame] = useState<LudoGame>(() => newGame());
+  const [wins, setWins] = useState<Partial<Record<LudoColor, number>>>({});
   const [showResult, setShowResult] = useState(false);
   const reported = useRef(false);
 
-  const name = (color: LudoColor) => (color === you ? "You" : `${LUDO_COLOR_NAMES[color]} bot`);
-  const myTurn = game.status === "playing" && game.turn === you;
-  const movable = myTurn ? legalTokens(game) : [];
+  const seatOf = (color: LudoColor) => seats.find((seat) => seat.color === color);
+  const name = (color: LudoColor) => seatOf(color)?.name ?? color;
+  const humanTurn = game.status === "playing" && humans.includes(game.turn);
+  const movable = humanTurn ? legalTokens(game) : [];
 
   // Computer players roll, wait for the die to settle, then move
   useEffect(() => {
-    if (game.status !== "playing" || game.turn === you) return;
+    if (game.status !== "playing" || !seatOf(game.turn)?.bot) return;
     const timer = setTimeout(
       () => setGame((g) => (g.phase === "roll" ? applyRoll(g, rollDie()) : applyMove(g, chooseBotToken(g, level)))),
       game.phase === "roll" ? BOT_ROLL_MS : DIE_SETTLE_MS + 250
     );
     return () => clearTimeout(timer);
-  }, [game, you, level]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- seats are fixed for the life of this component
+  }, [game, level]);
 
-  // Play your move for you when there's only one real choice
+  // Play a person's move for them when there's only one real choice
   useEffect(() => {
-    if (!myTurn || game.phase !== "move") return;
+    if (!humanTurn || game.phase !== "move") return;
     const choices = distinctChoices(game);
     if (choices.length !== 1) return;
     const timer = setTimeout(() => setGame((g) => applyMove(g, choices[0])), DIE_SETTLE_MS + AUTO_MOVE_MS);
     return () => clearTimeout(timer);
-  }, [game, myTurn]);
+  }, [game, humanTurn]);
 
-  // Report the result once, then pop it up after the last token has walked home
+  // Count the win once, then pop up the result after the last token has walked home
   useEffect(() => {
-    if (game.status !== "finished" || reported.current) return;
+    if (game.status !== "finished" || !game.winner || reported.current) return;
     reported.current = true;
-    onGameOver(level, game.winner === you);
+    const winner = game.winner;
+    setWins((w) => ({ ...w, [winner]: (w[winner] ?? 0) + 1 }));
+    onGameOver?.(humans.includes(winner));
     const timer = setTimeout(() => setShowResult(true), 900);
     return () => clearTimeout(timer);
-  }, [game.status, game.winner, level, you, onGameOver]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reporting re-renders the parent with a new onGameOver; that mustn't cancel the pop-up
+  }, [game.status, game.winner]);
 
   const roll = () => {
-    if (myTurn && game.phase === "roll") setGame((g) => applyRoll(g, rollDie()));
+    if (humanTurn && game.phase === "roll") setGame((g) => applyRoll(g, rollDie()));
   };
 
   // Space bar rolls the die too
@@ -88,18 +111,22 @@ export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOv
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  // Solo you always start; at a shared table last game's winner goes first
   const restart = () => {
     reported.current = false;
     setShowResult(false);
-    setGame(newGame());
+    setGame(newGame(solo ? undefined : (game.winner ?? undefined)));
   };
 
-  const status =
-    game.status === "finished" && game.winner
-      ? game.winner === you
-        ? "You win! 🎉"
-        : `${name(game.winner)} wins`
-      : `${name(game.turn)} is playing…`;
+  const winner = game.status === "finished" ? game.winner : null;
+  const humanWon = winner !== null && humans.includes(winner);
+  const status = winner
+    ? solo && humanWon
+      ? "You win! 🎉"
+      : `${name(winner)} wins`
+    : `${name(game.turn)} is playing…`;
+  const turnTitle = solo ? "Your turn" : `${name(game.turn)}'s turn`;
+  const rollHint = solo ? "Tap the die to roll" : "Pass the phone and tap the die to roll";
 
   return (
     <div className="mx-auto grid w-full max-w-6xl gap-4 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_16rem] lg:items-start">
@@ -108,9 +135,9 @@ export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOv
           game={game}
           movable={game.phase === "move" ? movable : []}
           onTokenClick={(token) =>
-            setGame((g) => (g.turn === you && legalTokens(g).includes(token) ? applyMove(g, token) : g))
+            setGame((g) => (humans.includes(g.turn) && legalTokens(g).includes(token) ? applyMove(g, token) : g))
           }
-          perspective={you}
+          perspective={seats[0].color}
           label={name}
           center={
             <Die
@@ -118,7 +145,7 @@ export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOv
               rollId={game.rolls}
               color={game.turn}
               rolledBy={game.roll?.color ?? null}
-              canRoll={myTurn && game.phase === "roll"}
+              canRoll={humanTurn && game.phase === "roll"}
               onRoll={roll}
             />
           }
@@ -127,20 +154,25 @@ export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOv
 
       <aside className="flex flex-col gap-3">
         <TurnBanner
-          color={game.status === "finished" && game.winner ? game.winner : game.turn}
-          mine={myTurn}
-          title={myTurn ? "Your turn" : status}
+          color={winner ?? game.turn}
+          mine={humanTurn}
+          title={humanTurn ? turnTitle : status}
           subtitle={
-            myTurn
+            humanTurn
               ? game.phase === "roll"
-                ? "Tap the die to roll"
-                : `You rolled a ${game.roll?.value}. Tap a glowing token.`
+                ? rollHint
+                : `${solo ? "You" : name(game.turn)} rolled a ${game.roll?.value}. Tap a glowing token.`
               : describeNote(game.note, name)
           }
         />
 
         <div className="rounded-xl border bg-card p-2 text-card-foreground">
-          <PlayerList game={game} colors={game.players} name={name} />
+          <PlayerList
+            game={game}
+            colors={game.players}
+            name={name}
+            extra={solo ? undefined : (color) => `${wins[color] ?? 0} won`}
+          />
         </div>
 
         <div className="grid grid-cols-2 gap-2">
@@ -158,12 +190,12 @@ export default function SoloLudo({ you, opponents, arms, level, onExit, onGameOv
         </div>
       </aside>
 
-      {game.winner && (
+      {winner && (
         <GameOverDialog
           open={showResult}
           onOpenChange={setShowResult}
-          won={game.winner === you}
-          winnerName={name(game.winner)}
+          won={humanWon}
+          winnerName={solo && humanWon ? "You" : name(winner)}
         >
           <Button className="w-full" onClick={restart}>
             <RotateCcw className="mr-2 h-4 w-4" /> Play again
